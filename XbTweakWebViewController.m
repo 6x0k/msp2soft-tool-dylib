@@ -17,12 +17,15 @@ static NSString * const kXbDesktopUserAgent =
 
 @interface XbTweakWebViewController ()
 @property (nonatomic, strong) WKWebView *webView;
+@property (nonatomic) NSUInteger contentCrashes;
 @end
 
 @implementation XbTweakWebViewController
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+
+    XbTweakStage(@"webclient:viewDidLoad", @"begin");
 
     self.title = @"6x0k Space";
     self.view.backgroundColor = UIColor.blackColor;
@@ -41,9 +44,21 @@ static NSString * const kXbDesktopUserAgent =
     if (@available(iOS 10.0, *)) {
         configuration.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
     }
-    [[XbTweakBridge sharedBridge] attachFullToolToConfiguration:configuration];
+
+    // Diagnostic switch: opens the fallback client without any tweak scripts.
+    // If the app stops crashing in that mode, the crash is caused by the
+    // injected tool; otherwise it is WKWebView itself.
+    if (XbTweakPlainClientEnabled()) {
+        [[XbTweakBridge sharedBridge] skipConfiguration:configuration];
+        XbTweakStage(@"webclient:plain-mode", @"tool disabled (NoToolInClient)");
+    } else {
+        [[XbTweakBridge sharedBridge] attachFullToolToConfiguration:configuration];
+        XbTweakStage(@"webclient:configured", @"scripts attached");
+    }
 
     self.webView = [[WKWebView alloc] initWithFrame:self.view.bounds configuration:configuration];
+    XbTweakStage(@"webclient:webview", @"created %@", self.webView);
+
     self.webView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.webView.navigationDelegate = self;
     self.webView.UIDelegate = self;
@@ -55,7 +70,11 @@ static NSString * const kXbDesktopUserAgent =
     self.webView.backgroundColor = UIColor.blackColor;
     [self.view addSubview:self.webView];
 
-    [self.webView loadRequest:[NSURLRequest requestWithURL:[self homeURL]]];
+    NSURL *url = [self homeURL];
+    XbTweakStage(@"webclient:load", @"requesting %@", url.absoluteString ?: @"(nil)");
+    if (url) {
+        [self.webView loadRequest:[NSURLRequest requestWithURL:url]];
+    }
 }
 
 - (NSURL *)homeURL {
@@ -68,6 +87,7 @@ static NSString * const kXbDesktopUserAgent =
 }
 
 - (void)closePressed {
+    XbTweakStage(@"webclient:close", @"user closed");
     void (^done)(void) = ^{
         if (self.onClose) self.onClose();
     };
@@ -88,6 +108,27 @@ static NSString * const kXbDesktopUserAgent =
 
 #pragma mark - WKNavigationDelegate
 
+- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
+    XbTweakStage(@"webclient:nav-start", @"%@", webView.URL.absoluteString ?: @"(nil)");
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    XbTweakStage(@"webclient:nav-finish", @"%@ (title %@)",
+                 webView.URL.absoluteString ?: @"(nil)", webView.title ?: @"(nil)");
+}
+
+- (void)webView:(WKWebView *)webView
+    didFailProvisionalNavigation:(WKNavigation *)navigation
+                       withError:(NSError *)error {
+    XbTweakLog(@"provisional navigation failed: %@", error.localizedDescription);
+}
+
+- (void)webView:(WKWebView *)webView
+    didFailNavigation:(WKNavigation *)navigation
+            withError:(NSError *)error {
+    XbTweakLog(@"navigation failed: %@", error.localizedDescription);
+}
+
 - (void)webView:(WKWebView *)webView
     decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
@@ -96,8 +137,16 @@ static NSString * const kXbDesktopUserAgent =
 }
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
-    XbTweakLog(@"web content process terminated — reloading");
-    [webView reload];
+    self.contentCrashes += 1;
+    XbTweakStage(@"webclient:content-died", @"attempt %lu (%@)",
+                 (unsigned long)self.contentCrashes, webView.URL.absoluteString ?: @"(nil)");
+    // Reload once; a repeating crash (e.g. a runaway script) must not turn into
+    // an endless relaunch loop that gets the app killed.
+    if (self.contentCrashes <= 2) {
+        [webView reload];
+    } else {
+        XbTweakLog(@"web content process keeps crashing — giving up");
+    }
 }
 
 #pragma mark - WKUIDelegate

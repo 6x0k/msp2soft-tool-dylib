@@ -118,11 +118,21 @@ static NSString * const kXbButtonCenterKey = @"XbTweakButtonCenter";
     if (self.started) return;
     self.started = YES;
 
+    XbTweakStage(@"controller:start", @"reading preferences");
+
     NSDictionary *prefs = XbTweakPreferences();
     id autoOpen = prefs[@"AutoOpen"];
     id showButton = prefs[@"ShowButton"];
     self.autoOpen = autoOpen ? [autoOpen boolValue] : YES;
     self.showButton = showButton ? [showButton boolValue] : YES;
+
+    // If the previous run died while the fallback client was open, do not open
+    // it again automatically — otherwise a crash turns into a launch loop and
+    // the app becomes unusable. The button still works.
+    if (XbTweakPreviousRunDiedInWebClient()) {
+        XbTweakLog(@"previous run ended with the web client open — auto-open disabled");
+        self.autoOpen = NO;
+    }
 
     double openDelay = 7.0;
     id delayValue = prefs[@"AutoOpenDelay"];
@@ -176,6 +186,8 @@ static NSString * const kXbButtonCenterKey = @"XbTweakButtonCenter";
         return;
     }
 
+    XbTweakStage(@"overlay:install", @"begin");
+
     XbOverlayWindow *window = nil;
     if (@available(iOS 13.0, *)) {
         UIWindowScene *scene = XbTweakActiveWindow().windowScene;
@@ -194,6 +206,7 @@ static NSString * const kXbButtonCenterKey = @"XbTweakButtonCenter";
     if (!window) {
         window = [[XbOverlayWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     }
+    XbTweakMarkOverlayWindow(window);
 
     window.windowLevel = UIWindowLevelAlert - 1.0;
     window.backgroundColor = UIColor.clearColor;
@@ -215,6 +228,14 @@ static NSString * const kXbButtonCenterKey = @"XbTweakButtonCenter";
     button.accessibilityLabel = @"6x0k Space öffnen";
     [button addTarget:self action:@selector(buttonPressed) forControlEvents:UIControlEventTouchUpInside];
 
+    // Long press = diagnostics log (survives crashes; also shows the previous
+    // run). This is the fastest way to find out why an open attempt failed.
+    UILongPressGestureRecognizer *longPress =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:self
+                                                      action:@selector(buttonLongPressed:)];
+    longPress.minimumPressDuration = 0.6;
+    [button addGestureRecognizer:longPress];
+
     CGSize size = window.rootViewController.view.bounds.size;
     NSString *savedCenter = [NSUserDefaults.standardUserDefaults stringForKey:kXbButtonCenterKey];
     CGPoint center = savedCenter.length > 0 ? CGPointFromString(savedCenter) : CGPointZero;
@@ -231,7 +252,7 @@ static NSString * const kXbButtonCenterKey = @"XbTweakButtonCenter";
     self.button = button;
     [self clampButton];
 
-    XbTweakLog(@"overlay button installed at %@", NSStringFromCGPoint(button.center));
+    XbTweakStage(@"overlay:installed", @"button at %@", NSStringFromCGPoint(button.center));
 }
 
 - (void)clampButton {
@@ -250,36 +271,141 @@ static NSString * const kXbButtonCenterKey = @"XbTweakButtonCenter";
     [self presentWebClient];
 }
 
+- (void)buttonLongPressed:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    [self showDiagnostics];
+}
+
+#pragma mark - Diagnostics
+
+- (NSString *)diagnosticsText {
+    NSString *current = XbTweakLogText(nil, 140);
+    NSString *previous = XbTweakLogText(@"prev", 140);
+
+    NSString *text = [NSString stringWithFormat:
+        @"Datei:\n%@\n\n=== Dieser Start ===\n%@\n\n=== Letzter Start ===\n%@\n",
+        XbTweakLogPathForRun(nil),
+        current.length ? current : @"(leer)",
+        previous.length ? previous : @"(leer)"];
+
+    // Alerts get unusable past a few thousand characters; the interesting part
+    // of a crash log is the end.
+    if (text.length > 4500) {
+        text = [@"…\n" stringByAppendingString:[text substringFromIndex:text.length - 4500]];
+    }
+    return text;
+}
+
+- (void)showDiagnostics {
+    NSString *text = [self diagnosticsText];
+    XbTweakLog(@"diagnostics requested (%lu chars)", (unsigned long)text.length);
+
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:@"XbTweak Log"
+                                            message:text
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Kopieren"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        UIPasteboard.generalPasteboard.string = text;
+        [weakSelf presentNotice:@"Log in die Zwischenablage kopiert."];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Log leeren"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+        XbTweakLogReset();
+        [weakSelf presentNotice:@"Log geleert."];
+    }]];
+
+    BOOL plain = XbTweakPlainClientEnabled();
+    NSString *plainTitle = plain ? @"Tool im Client: AUS → einschalten"
+                                 : @"Tool im Client: AN → ausschalten";
+    [alert addAction:[UIAlertAction actionWithTitle:plainTitle
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        XbTweakSetPlainClientEnabled(!plain);
+        [weakSelf presentNotice:plain
+            ? @"Tool im Client wieder aktiv. Client neu öffnen."
+            : @"Client lädt jetzt ohne Tool (Diagnose). Client neu öffnen."];
+    }]];
+
+    [alert addAction:[UIAlertAction actionWithTitle:@"Schließen"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+
+    UIViewController *presenter = self.overlayWindow.rootViewController;
+    if (!presenter || !presenter.view.window) presenter = XbTweakTopViewController();
+    if (!presenter) {
+        XbTweakLog(@"cannot show diagnostics: no presenter");
+        return;
+    }
+    @try {
+        [presenter presentViewController:alert animated:YES completion:nil];
+    } @catch (NSException *exception) {
+        XbTweakLog(@"diagnostics alert failed: %@: %@", exception.name, exception.reason);
+    }
+}
+
+- (void)presentNotice:(NSString *)message {
+    UIViewController *presenter = self.overlayWindow.rootViewController;
+    if (!presenter || !presenter.view.window) presenter = XbTweakTopViewController();
+    if (!presenter) return;
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:nil
+                                                                  message:message
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    @try {
+        [presenter presentViewController:alert animated:YES completion:nil];
+    } @catch (NSException *exception) {
+        XbTweakLog(@"notice alert failed: %@", exception.reason);
+    }
+}
+
 #pragma mark - Fallback web client
 
 - (void)noteInjectedWebView:(WKWebView *)webView {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.didInjectHost) return;
         self.didInjectHost = YES;
-        XbTweakLog(@"tool injected into host web view (%@) — auto-open disabled",
-                   webView.URL.host ?: @"pending");
+        XbTweakStage(@"inject:host", @"tool injected into host web view (%@)",
+                     webView.URL.host ?: @"pending");
     });
 }
 
 - (void)maybeAutoOpen {
     if (!self.autoOpen || self.didInjectHost || self.presenting) return;
     if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
-    XbTweakLog(@"no host web view injected — opening fallback web client");
+    XbTweakStage(@"webclient:auto-open", @"no host web view injected");
     [self presentWebClient];
 }
 
 - (void)presentWebClient {
     if (self.presenting) return;
 
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self presentWebClient]; });
+        return;
+    }
+
+    XbTweakStage(@"webclient:present", @"begin");
+
     UIViewController *top = XbTweakTopViewController();
     if (!top) {
         XbTweakLog(@"cannot present: no top view controller");
+        return;
+    }
+    if (top.presentedViewController || top.isBeingPresented || top.isBeingDismissed) {
+        XbTweakLog(@"cannot present: %@ is busy (%@)", NSStringFromClass([top class]),
+                   top.presentedViewController ? NSStringFromClass([top.presentedViewController class]) : @"transition");
         return;
     }
 
     XbTweakWebViewController *webClient = [[XbTweakWebViewController alloc] init];
     __weak typeof(self) weakSelf = self;
     webClient.onClose = ^{
+        XbTweakStage(@"webclient:close", @"dismissed");
         weakSelf.presenting = NO;
         // The user closed the client deliberately — don't auto-open again.
         weakSelf.autoOpen = NO;
@@ -289,15 +415,27 @@ static NSString * const kXbButtonCenterKey = @"XbTweakButtonCenter";
     nav.modalPresentationStyle = UIModalPresentationFullScreen;
     self.presenting = YES;
 
-    [top presentViewController:nav animated:YES completion:^{
-        if (top.presentedViewController != nav) {
-            // Presentation was refused (e.g. another transition in progress).
-            weakSelf.presenting = NO;
-            XbTweakLog(@"fallback web client presentation failed");
-        } else {
-            XbTweakLog(@"fallback web client presented");
-        }
-    }];
+    XbTweakStage(@"webclient:open", @"presenting from %@ in %@",
+                 NSStringFromClass([top class]), NSStringFromClass([top.view.window class]));
+
+    @try {
+        [top presentViewController:nav animated:YES completion:^{
+            if (top.presentedViewController != nav) {
+                // Presentation was refused (e.g. another transition in progress).
+                weakSelf.presenting = NO;
+                XbTweakLog(@"fallback web client presentation failed");
+            } else {
+                XbTweakStage(@"webclient:opened", @"visible");
+            }
+        }];
+    } @catch (NSException *exception) {
+        // e.g. "Attempt to present ... whose view is not in the window hierarchy"
+        // — never let that kill the app.
+        self.presenting = NO;
+        XbTweakLog(@"presenting the web client threw %@: %@", exception.name, exception.reason);
+        [self presentNotice:[NSString stringWithFormat:@"Web-Client konnte nicht geöffnet werden: %@",
+                             exception.reason ?: exception.name]];
+    }
 }
 
 @end

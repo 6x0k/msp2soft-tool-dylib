@@ -9,26 +9,34 @@
 
 #import "XbTweakBridge.h"
 #import <UIKit/UIKit.h>
+#import <objc/runtime.h>
 #import "XbTweakCommon.h"
 #import "XbTweakController.h"
 
 NSString * const XbTweakBridgeMessageName = @"xbBridge";
 
+/// Marker on the host's WKWebViewConfiguration. An associated object is exact
+/// and cannot silently expire like a weak hash-table entry (the configuration
+/// is only kept alive by the web view, so a weak entry could vanish between two
+/// web views that share one configuration).
+static const void *kXbAttachedConfigurationKey = &kXbAttachedConfigurationKey;
+
 typedef void (^XbReplyBlock)(NSDictionary *reply);
 
 @interface XbTweakBridge ()
 @property (nonatomic, strong) NSMutableDictionary<NSString *, id> *jsonCache;
-@property (nonatomic, strong) NSHashTable<WKWebViewConfiguration *> *attachedConfigurations;
 /// webView -> id of the document the tool was last injected into. Weak keys,
 /// so navigations/reloads (new xbhook.js run = new id) re-inject correctly.
 @property (nonatomic, strong) NSMapTable<WKWebView *, NSString *> *injectedDocuments;
 @property (nonatomic, strong) NSTimer *wakeTimer;
 @property (nonatomic, weak) WKWebView *alarmWebView;
+@property (nonatomic) NSUInteger messageCount;
 
 - (void)injectToolIntoWebView:(WKWebView *)webView docId:(nullable NSString *)docId;
 - (void)runScripts:(NSArray<NSString *> *)scripts
              index:(NSUInteger)index
          inWebView:(WKWebView *)webView;
+- (void)noteBridgeMessage:(NSString *)type;
 - (void)handleMessage:(NSDictionary *)msg webView:(WKWebView *)webView reply:(XbReplyBlock)reply;
 - (void)evaluate:(nullable NSString *)js
        inWebView:(WKWebView *)webView
@@ -60,7 +68,6 @@ typedef void (^XbReplyBlock)(NSDictionary *reply);
 - (instancetype)init {
     if ((self = [super init])) {
         _jsonCache = [NSMutableDictionary dictionary];
-        _attachedConfigurations = [NSHashTable weakObjectsHashTable];
         _injectedDocuments = [NSMapTable weakToStrongObjectsMapTable];
     }
     return self;
@@ -71,9 +78,10 @@ typedef void (^XbReplyBlock)(NSDictionary *reply);
 - (BOOL)attachToConfiguration:(WKWebViewConfiguration *)configuration {
     if (!configuration) return NO;
 
-    @synchronized (self.attachedConfigurations) {
-        if ([self.attachedConfigurations containsObject:configuration]) return NO;
-        [self.attachedConfigurations addObject:configuration];
+    @synchronized (self) {
+        if (objc_getAssociatedObject(configuration, kXbAttachedConfigurationKey)) return NO;
+        objc_setAssociatedObject(configuration, kXbAttachedConfigurationKey, @YES,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
     WKUserContentController *ucc = configuration.userContentController;
@@ -89,6 +97,22 @@ typedef void (^XbReplyBlock)(NSDictionary *reply);
     //   stub.js    — captures the auth token from the very first fetch/XHR
     // The heavy boot/app pair is injected by the native side once xbhook.js
     // confirms we are on MSP2, so unrelated web views stay untouched.
+    // First script: report uncaught page errors (and unhandled rejections) back
+    // to the native log. Without this a failing boot/app run is invisible.
+    static NSString * const errorTrap =
+        @"(function(){"
+         "if(window.__xbErrTrap)return;window.__xbErrTrap=1;"
+         "function send(m){try{window.webkit.messageHandlers.xbBridge.postMessage({kind:'log',text:m});}catch(e){}}"
+         "window.addEventListener('error',function(e){"
+         "send('JS-ERROR '+(e&&e.message||'?')+' @'+(e&&e.filename||'')+':'+(e&&e.lineno||0));});"
+         "window.addEventListener('unhandledrejection',function(e){"
+         "var r=e&&e.reason;"
+         "send('JS-REJECT '+(r&&r.message?r.message:String(r)));});"
+         "})();";
+    [ucc addUserScript:[[WKUserScript alloc] initWithSource:[self hostGatedSource:errorTrap]
+                                              injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                           forMainFrameOnly:YES]];
+
     NSArray<NSString *> *scripts = @[@"bridge.js", @"xbhook.js", @"seed.js", @"stub.js"];
     for (NSString *name in scripts) {
         NSString *source = XbTweakTextForResource(name);
@@ -108,24 +132,29 @@ typedef void (^XbReplyBlock)(NSDictionary *reply);
     [ucc removeScriptMessageHandlerForName:XbTweakBridgeMessageName];
     [ucc addScriptMessageHandler:self name:XbTweakBridgeMessageName];
 
-    XbTweakLog(@"attached bridge to WKWebViewConfiguration %p", configuration);
+    XbTweakStage(@"bridge:attach", @"configuration %p (%lu user scripts)",
+                 (__bridge void *)configuration, (unsigned long)ucc.userScripts.count);
     return YES;
 }
 
+/// Kept for the embedded web client. boot.js/app.js are *not* added as user
+/// scripts: xbhook.js already asks the native side to inject them, and a ~2 MB
+/// user script costs another 2 MB of IPC + a second evaluation per document.
+/// That double injection is exactly the kind of thing that can push the web
+/// content process over the edge on older devices.
 - (BOOL)attachFullToolToConfiguration:(WKWebViewConfiguration *)configuration {
     [self attachToConfiguration:configuration];
-    WKUserContentController *ucc = configuration.userContentController;
-    NSArray<NSString *> *scripts = @[@"boot.js", @"app.js"];
-    for (NSString *name in scripts) {
-        NSString *source = XbTweakTextForResource(name);
-        if (source.length == 0) continue;
-        source = [self hostGatedSource:source];
-        WKUserScript *script = [[WKUserScript alloc] initWithSource:source
-                                                       injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-                                                    forMainFrameOnly:YES];
-        [ucc addUserScript:script];
-    }
+    XbTweakStage(@"bridge:attach-full", @"tool injection deferred to xbhook");
     return YES;
+}
+
+- (void)skipConfiguration:(WKWebViewConfiguration *)configuration {
+    if (!configuration) return;
+    @synchronized (self) {
+        objc_setAssociatedObject(configuration, kXbAttachedConfigurationKey, @YES,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    XbTweakStage(@"bridge:skip", @"configuration %p left untouched", (__bridge void *)configuration);
 }
 
 /// Wraps a script so it only executes on moviestarplanet2.com, even though it
@@ -141,8 +170,8 @@ typedef void (^XbReplyBlock)(NSDictionary *reply);
 
 - (void)bindWebView:(WKWebView *)webView {
     if (!webView) return;
-    XbTweakLog(@"WKWebView %p created (bundle: %@)", webView,
-               [NSBundle mainBundle].bundleIdentifier ?: @"?");
+    XbTweakStage(@"webview:created", @"%@ (bundle: %@)", (__bridge void *)webView,
+                 [NSBundle mainBundle].bundleIdentifier ?: @"?");
 }
 
 - (NSString *)scriptNamed:(NSString *)filename {
@@ -181,14 +210,37 @@ typedef void (^XbReplyBlock)(NSDictionary *reply);
 
     NSString *msgId = [body[@"id"] isKindOfClass:[NSString class]] ? body[@"id"] : nil;
     NSDictionary *msg = [body[@"msg"] isKindOfClass:[NSDictionary class]] ? body[@"msg"] : @{};
+    if ([msg[@"type"] isKindOfClass:[NSString class]]) {
+        [self noteBridgeMessage:msg[@"type"]];
+    }
 
     __weak typeof(self) weakSelf = self;
-    [self handleMessage:msg webView:webView reply:^(NSDictionary *reply) {
-        [weakSelf resolveId:msgId reply:(reply ?: @{ @"ok": @NO }) inWebView:webView];
-    }];
+    XbReplyBlock reply = ^(NSDictionary *result) {
+        [weakSelf resolveId:msgId reply:(result ?: @{ @"ok": @NO }) inWebView:webView];
+    };
+
+    @try {
+        [self handleMessage:msg webView:webView reply:reply];
+    } @catch (NSException *exception) {
+        // A bridge handler must never take the app down.
+        XbTweakLog(@"bridge handler %@ threw %@: %@", msg[@"type"],
+                   exception.name, exception.reason);
+        reply(@{ @"ok": @NO, @"error": @"exception" });
+    }
 }
 
 #pragma mark - Message router (mirrors bg.js)
+
+/// Keeps the log readable: only the first few messages are recorded, but the
+/// *last* message before a crash is exactly what we need to see.
+- (void)noteBridgeMessage:(NSString *)type {
+    @synchronized (self) {
+        self.messageCount += 1;
+        if (self.messageCount <= 60) {
+            XbTweakStage(@"bridge:msg", @"#%lu %@", (unsigned long)self.messageCount, type);
+        }
+    }
+}
 
 - (void)handleMessage:(NSDictionary *)msg webView:(WKWebView *)webView reply:(XbReplyBlock)reply {
     NSString *type = [msg[@"type"] isKindOfClass:[NSString class]] ? msg[@"type"] : @"";
@@ -417,12 +469,11 @@ typedef void (^XbReplyBlock)(NSDictionary *reply);
     NSArray<NSString *> *scripts = @[@"seed.js", @"stub.js", @"boot.js", @"app.js"];
     [self runScripts:scripts index:0 inWebView:webView];
 }
-
 - (void)runScripts:(NSArray<NSString *> *)scripts
              index:(NSUInteger)index
          inWebView:(WKWebView *)webView {
     if (index >= scripts.count) {
-        XbTweakLog(@"tool injection finished");
+        XbTweakStage(@"inject:done", @"tool injection finished");
         return;
     }
 
@@ -437,6 +488,8 @@ typedef void (^XbReplyBlock)(NSDictionary *reply);
     [self evaluate:source inWebView:webView completion:^(id result, NSError *error) {
         if (error) {
             XbTweakLog(@"%@ failed: %@", name, error.localizedDescription);
+        } else {
+            XbTweakStage(@"js", @"%@ ok (%lu bytes)", name, (unsigned long)source.length);
         }
         [weakSelf runScripts:scripts index:index + 1 inWebView:webView];
     }];

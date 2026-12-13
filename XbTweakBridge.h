@@ -24,6 +24,10 @@ FOUNDATION_EXPORT NSString * const XbTweakBridgeMessageName;
 /// start. Used by the built-in fallback web client.
 - (BOOL)attachFullToolToConfiguration:(WKWebViewConfiguration *)configuration;
 
+/// Marks a configuration as "handled" without adding anything. Used for the
+/// diagnostic mode that opens the fallback client without any tweak scripts.
+- (void)skipConfiguration:(WKWebViewConfiguration *)configuration;
+
 /// Injects seed.js -> stub.js -> boot.js -> app.js into a live web view.
 /// Safe to call repeatedly; every web view is only injected once.
 - (void)injectToolIntoWebView:(WKWebView *)webView;

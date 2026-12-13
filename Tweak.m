@@ -45,9 +45,14 @@ static XbWKInitFn XbOriginalWKInit;
 
 static id XbWKInitWithFrame(id self, SEL _cmd, CGRect frame, WKWebViewConfiguration *configuration) {
     // Must happen before the original initializer: the web view copies its
-    // configuration at creation time.
-    if (configuration) {
-        [[XbTweakBridge sharedBridge] attachToConfiguration:configuration];
+    // configuration at creation time. Never let a failure here break the host
+    // app — worse case the web view is created without the tool.
+    @try {
+        if (configuration) {
+            [[XbTweakBridge sharedBridge] attachToConfiguration:configuration];
+        }
+    } @catch (NSException *exception) {
+        XbTweakLog(@"attach to configuration threw: %@: %@", exception.name, exception.reason);
     }
     WKWebView *webView = XbOriginalWKInit(self, _cmd, frame, configuration);
     [[XbTweakBridge sharedBridge] bindWebView:webView];
@@ -129,18 +134,26 @@ static void XbUILoadHTMLString(id self, SEL _cmd, NSString *string, NSURL *baseU
 __attribute__((constructor))
 static void XbTweakConstructor(void) {
     @autoreleasepool {
+        XbTweakLogReset();
+        XbTweakInstallCrashHandler();
+
         NSString *bundleID = [NSBundle mainBundle].bundleIdentifier ?: @"?";
-        XbTweakLog(@"loaded into %@ (%@)", bundleID, [NSProcessInfo processInfo].processName);
+        XbTweakStage(@"constructor", @"loaded into %@ (%@)", bundleID,
+                     [NSProcessInfo processInfo].processName);
 
         // Never surface UI inside SpringBoard, even if a filter is misconfigured.
         if ([bundleID isEqualToString:@"com.apple.springboard"]) return;
 
         IMP original = NULL;
-        if (XbSwizzle(NSClassFromString(@"WKWebView"),
-                      @selector(initWithFrame:configuration:),
-                      (IMP)XbWKInitWithFrame, &original)) {
+        BOOL wkHooked = XbSwizzle(NSClassFromString(@"WKWebView"),
+                                  @selector(initWithFrame:configuration:),
+                                  (IMP)XbWKInitWithFrame, &original);
+        if (wkHooked) {
             XbOriginalWKInit = (XbWKInitFn)original;
         }
+        XbTweakStage(@"swizzle", @"WKWebView=%@ original=%p", wkHooked ? @"yes" : @"no",
+                     (void *)XbOriginalWKInit);
+
         original = NULL;
         if (XbSwizzle(NSClassFromString(@"WKWebView"),
                       @selector(initWithCoder:),
@@ -164,6 +177,7 @@ static void XbTweakConstructor(void) {
 
         dispatch_async(dispatch_get_main_queue(), ^{
             @autoreleasepool {
+                XbTweakStage(@"controller:start", @"main queue");
                 [[XbTweakController sharedController] start];
             }
         });
