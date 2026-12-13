@@ -291,10 +291,8 @@ typedef void (^XbReplyBlock)(NSDictionary *reply);
     id cached = self.jsonCache[key];
     if (cached) return cached;
 
-    NSString *path = XbTweakPathForResource(filename);
-    if (!path) return nil;
-    NSData *data = [NSData dataWithContentsOfFile:path];
-    if (!data) return nil;
+    NSData *data = XbTweakDataForResource(filename);
+    if (data.length == 0) return nil;
 
     NSError *error = nil;
     id object = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];

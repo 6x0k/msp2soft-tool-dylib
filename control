@@ -6,4 +6,4 @@ Description: Injects the 6x0k Space tool into the official MovieStarPlanet 2 app
 Maintainer: 6x0k
 Author: 6x0k
 Section: Tweaks
-Depends: firmware (>= 14.0), (mobilesubstrate (>= 0.9.5000) | ellekit)
+Depends: firmware (>= 14.0), (mobilesubstrate (>= 0.9.5000) | ellekit | libhooker)

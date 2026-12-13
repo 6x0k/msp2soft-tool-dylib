@@ -4,6 +4,7 @@
 //
 
 #import "XbTweakCommon.h"
+#import "XbTweakResources.h"
 
 static NSString * const kXbPreferencesDomain = @"com.6x0k.xbtweak";
 
@@ -92,19 +93,37 @@ NSString *XbTweakPathForResource(NSString *filename) {
 }
 
 NSString *XbTweakTextForResource(NSString *filename) {
-    NSString *path = XbTweakPathForResource(filename);
-    if (!path) {
+    NSData *data = XbTweakDataForResource(filename);
+    if (!data) {
         XbTweakLog(@"missing resource: %@", filename);
         return nil;
     }
-    NSError *error = nil;
-    NSString *text = [NSString stringWithContentsOfFile:path
-                                               encoding:NSUTF8StringEncoding
-                                                  error:&error];
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     if (!text) {
-        XbTweakLog(@"cannot read %@: %@", path, error.localizedDescription);
+        XbTweakLog(@"%@ is not valid UTF-8", filename);
     }
     return text;
+}
+
+NSData *XbTweakDataForResource(NSString *filename) {
+    if (filename.length == 0) return nil;
+
+    // 1) real file (jailbreak install, or scripts dropped into the app bundle)
+    NSString *path = XbTweakPathForResource(filename);
+    if (path) {
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (data.length > 0) return data;
+        XbTweakLog(@"cannot read %@", path);
+    }
+    // 2) copy embedded into the dylib by tools/gen-embedded.py
+    NSData *embedded = XbEmbeddedDataForResource(filename);
+    if (embedded.length > 0) {
+        XbTweakLog(@"using embedded %@ (%lu bytes)",
+                   filename, (unsigned long)embedded.length);
+        return embedded;
+    }
+
+    return nil;
 }
 
 void XbTweakLog(NSString *format, ...) {

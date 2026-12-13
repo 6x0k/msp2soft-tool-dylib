@@ -19,6 +19,10 @@ FOUNDATION_EXPORT NSString * _Nullable XbTweakPathForResource(NSString *filename
 /// UTF-8 contents of a bundled script/data file, or nil when missing.
 FOUNDATION_EXPORT NSString * _Nullable XbTweakTextForResource(NSString *filename);
 
+/// Raw bytes of a resource: file on disk if present, otherwise the copy that
+/// tools/gen-embedded.py embedded into the dylib. nil when neither exists.
+FOUNDATION_EXPORT NSData * _Nullable XbTweakDataForResource(NSString *filename);
+
 FOUNDATION_EXPORT void XbTweakLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 
 /// YES for moviestarplanet2.com and any of its subdomains.
