@@ -36,6 +36,11 @@ typedef void (^XbReplyBlock)(NSDictionary *reply);
 - (void)runScripts:(NSArray<NSString *> *)scripts
              index:(NSUInteger)index
          inWebView:(WKWebView *)webView;
+/// Seeds the bundled xmas-card-bg.jpg as the panel background — but only when
+/// the user has not picked a background of their own yet (one-shot, see
+/// implementation). Runs before seed/stub/boot/app.
+- (void)seedDefaultPanelBackgroundInWebView:(WKWebView *)webView
+                                 completion:(void (^)(void))completion;
 - (void)noteBridgeMessage:(NSString *)type;
 - (void)handleMessage:(NSDictionary *)msg webView:(WKWebView *)webView reply:(XbReplyBlock)reply;
 - (void)evaluate:(nullable NSString *)js
@@ -470,8 +475,71 @@ typedef void (^XbReplyBlock)(NSDictionary *reply);
     [[XbTweakController sharedController] noteInjectedWebView:webView];
 
     // Order matters: the auth stub must be in place before boot/app run.
-    NSArray<NSString *> *scripts = @[@"seed.js", @"stub.js", @"boot.js", @"app.js"];
-    [self runScripts:scripts index:0 inWebView:webView];
+    // The default panel background is seeded first (app.js reads it
+    // synchronously via xbLoadPanelBgSync while building the panel).
+    __weak typeof(self) weakSelf = self;
+    [self seedDefaultPanelBackgroundInWebView:webView completion:^{
+        NSArray<NSString *> *scripts = @[@"seed.js", @"stub.js", @"boot.js", @"app.js"];
+        [weakSelf runScripts:scripts index:0 inWebView:webView];
+    }];
+}
+
+- (void)seedDefaultPanelBackgroundInWebView:(WKWebView *)webView
+                                 completion:(void (^)(void))completion {
+    void (^done)(void) = ^{ if (completion) completion(); };
+    if (!webView) { done(); return; }
+
+    // Opt-out for testing/packaging: DefaultPanelBackground = NO.
+    id configured = XbTweakPreferences()[@"DefaultPanelBackground"];
+    if ([configured respondsToSelector:@selector(boolValue)] && ![configured boolValue]) {
+        XbTweakStage(@"bg:seed-skip", @"disabled via DefaultPanelBackground=NO");
+        done();
+        return;
+    }
+
+    // Tiny probe first: the ~667 KB base64 image is only sent into the page
+    // when the user has no background yet and we have not seeded before.
+    // "__xb_default_bg_seeded_v1" stays set even if the user later removes the
+    // background in the tool settings — their choice must not be undone on the
+    // next load.
+    NSString *probe =
+        @"(function(){try{"
+         "if(localStorage.getItem('__xb_default_bg_seeded_v1'))return 'done';"
+         "if(localStorage.getItem('_xb_panel_bg_v1'))return 'done';"
+         "try{var p=JSON.parse(localStorage.getItem('_xb_prefs_v1')||'{}');"
+         "if(p&&p.pbg)return 'done';}catch(e){}"
+         "return 'seed';}catch(e){return 'done';}})()";
+    [self evaluate:probe inWebView:webView completion:^(id _Nullable result, NSError * _Nullable error) {
+        if (error || ![result isKindOfClass:[NSString class]] ||
+            ![(NSString *)result isEqualToString:@"seed"]) {
+            done();
+            return;
+        }
+
+        NSData *image = XbTweakDataForResource(@"xmas-card-bg.jpg");
+        if (image.length == 0) {
+            XbTweakLog(@"xmas-card-bg.jpg missing — skipping default panel background");
+            done();
+            return;
+        }
+        NSString *base64 = [image base64EncodedStringWithOptions:0];
+        NSString *js = [NSString stringWithFormat:
+            @"(function(){try{"
+             "var bg={kind:'bundled',name:'xmas-card-bg.jpg',"
+             "src:'data:image/jpeg;base64,%@'};"
+             "window.__xbPanelBg=bg;"
+             "try{localStorage.setItem('_xb_panel_bg_v1',JSON.stringify(bg));}catch(e){}"
+             "try{localStorage.setItem('__xb_default_bg_seeded_v1','1');}catch(e){}"
+             "}catch(e){}})();", base64];
+        [self evaluate:js inWebView:webView completion:^(id _Nullable _result, NSError * _Nullable seedError) {
+            if (seedError) {
+                XbTweakLog(@"seeding default panel background failed: %@", seedError.localizedDescription);
+            } else {
+                XbTweakStage(@"bg:seeded", @"xmas-card-bg.jpg set as default panel background");
+            }
+            done();
+        }];
+    }];
 }
 - (void)runScripts:(NSArray<NSString *> *)scripts
              index:(NSUInteger)index

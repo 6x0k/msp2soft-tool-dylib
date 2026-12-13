@@ -42,6 +42,10 @@ FILES = [
     "d1.json",
     "d2.json",
     "d3.json",
+    # Default panel background (seeded once by XbTweakBridge when the user has
+    # not picked a background of their own). JPEG is already compressed, so
+    # zlib barely shrinks it — it still rides along in the same pipeline.
+    "xmas-card-bg.jpg",
 ]
 
 

@@ -30,6 +30,13 @@ static NSString * const kXbDesktopUserAgent =
     self.title = @"6x0k Space";
     self.view.backgroundColor = UIColor.blackColor;
 
+    // The web view continues underneath the bar (see below), so the bar must
+    // not be an opaque slab: translucent blur + a whisper of dark tint reads as
+    // a floating glass strip over the page instead of a black block.
+    self.edgesForExtendedLayout = UIRectEdgeAll;
+    self.extendedLayoutIncludesOpaqueBars = YES;
+    [self xbConfigureTransparentNavigationBar];
+
     self.navigationItem.leftBarButtonItem =
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemClose
                                                       target:self
@@ -74,6 +81,37 @@ static NSString * const kXbDesktopUserAgent =
     XbTweakStage(@"webclient:load", @"requesting %@", url.absoluteString ?: @"(nil)");
     if (url) {
         [self.webView loadRequest:[NSURLRequest requestWithURL:url]];
+    }
+}
+
+/// Semi-transparent bar: ultra-thin dark blur with a barely-there tint and no
+/// separator line. Applies to the standard, scroll-edge and compact slots so
+/// the bar stays glassy in every state (including at scroll position top).
+- (void)xbConfigureTransparentNavigationBar {
+    UINavigationBar *bar = self.navigationController.navigationBar;
+    if (!bar) return;
+
+    bar.translucent = YES;
+    bar.tintColor = UIColor.whiteColor;
+
+    if (@available(iOS 13.0, *)) {
+        UINavigationBarAppearance *appearance = [[UINavigationBarAppearance alloc] init];
+        appearance.backgroundEffect =
+            [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+        appearance.backgroundColor = [UIColor colorWithRed:0.01 green:0.02 blue:0.05 alpha:0.22];
+        appearance.shadowColor = UIColor.clearColor;
+        appearance.titleTextAttributes = @{
+            NSForegroundColorAttributeName: UIColor.whiteColor,
+            NSFontAttributeName: [UIFont systemFontOfSize:17.0 weight:UIFontWeightSemibold],
+        };
+        bar.standardAppearance = appearance;
+        bar.scrollEdgeAppearance = appearance;
+        if (@available(iOS 15.0, *)) {
+            bar.compactAppearance = appearance;
+            bar.compactScrollEdgeAppearance = appearance;
+        }
+    } else {
+        bar.barTintColor = [UIColor colorWithRed:0.01 green:0.02 blue:0.05 alpha:0.32];
     }
 }
 
