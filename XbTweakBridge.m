@@ -1,0 +1,512 @@
+//
+//  XbTweakBridge.m
+//  6x0k Space — native side of the chrome.* bridge inside the MSP2 app.
+//
+//  Mirrors the message handlers of bg.js:
+//    xb:boot, xb:pack, xb:catalog, xb:home, xb:prefetch, xb:input,
+//    xb:injectMain, xb-clipboard-write, xbAgSchedule, xbAgClear
+//
+
+#import "XbTweakBridge.h"
+#import <UIKit/UIKit.h>
+#import "XbTweakCommon.h"
+#import "XbTweakController.h"
+
+NSString * const XbTweakBridgeMessageName = @"xbBridge";
+
+typedef void (^XbReplyBlock)(NSDictionary *reply);
+
+@interface XbTweakBridge ()
+@property (nonatomic, strong) NSMutableDictionary<NSString *, id> *jsonCache;
+@property (nonatomic, strong) NSHashTable<WKWebViewConfiguration *> *attachedConfigurations;
+/// webView -> id of the document the tool was last injected into. Weak keys,
+/// so navigations/reloads (new xbhook.js run = new id) re-inject correctly.
+@property (nonatomic, strong) NSMapTable<WKWebView *, NSString *> *injectedDocuments;
+@property (nonatomic, strong) NSTimer *wakeTimer;
+@property (nonatomic, weak) WKWebView *alarmWebView;
+
+- (void)injectToolIntoWebView:(WKWebView *)webView docId:(nullable NSString *)docId;
+- (void)runScripts:(NSArray<NSString *> *)scripts
+             index:(NSUInteger)index
+         inWebView:(WKWebView *)webView;
+- (void)handleMessage:(NSDictionary *)msg webView:(WKWebView *)webView reply:(XbReplyBlock)reply;
+- (void)evaluate:(nullable NSString *)js
+       inWebView:(WKWebView *)webView
+      completion:(void (^ _Nullable)(id _Nullable, NSError * _Nullable))completion;
+- (void)resolveId:(nullable NSString *)msgId
+            reply:(NSDictionary *)reply
+        inWebView:(WKWebView *)webView;
+- (NSString *)hostGatedSource:(NSString *)source;
+- (void)pushEvent:(NSDictionary *)event toWebView:(WKWebView *)webView;
+- (void)handleInput:(NSDictionary *)msg webView:(WKWebView *)webView reply:(XbReplyBlock)reply;
+- (void)scheduleWakeAfter:(NSTimeInterval)seconds webView:(WKWebView *)webView;
+- (void)cancelWake;
+- (id)jsonObject:(NSString *)filename;
+- (NSArray *)homesLight;
+- (nullable NSDictionary *)homeFullByName:(id)nameObject;
+@end
+
+@implementation XbTweakBridge
+
++ (instancetype)sharedBridge {
+    static XbTweakBridge *bridge;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        bridge = [[XbTweakBridge alloc] init];
+    });
+    return bridge;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _jsonCache = [NSMutableDictionary dictionary];
+        _attachedConfigurations = [NSHashTable weakObjectsHashTable];
+        _injectedDocuments = [NSMapTable weakToStrongObjectsMapTable];
+    }
+    return self;
+}
+
+#pragma mark - Attaching to a web view configuration
+
+- (BOOL)attachToConfiguration:(WKWebViewConfiguration *)configuration {
+    if (!configuration) return NO;
+
+    @synchronized (self.attachedConfigurations) {
+        if ([self.attachedConfigurations containsObject:configuration]) return NO;
+        [self.attachedConfigurations addObject:configuration];
+    }
+
+    WKUserContentController *ucc = configuration.userContentController;
+    if (!ucc) {
+        ucc = [[WKUserContentController alloc] init];
+        configuration.userContentController = ucc;
+    }
+
+    // Small, side-effect-free scripts start with the document:
+    //   bridge.js  — chrome.* shim
+    //   xbhook.js  — host gate (only talks to us on moviestarplanet2.com)
+    //   seed.js    — no-op placeholder (kept for parity with the extension)
+    //   stub.js    — captures the auth token from the very first fetch/XHR
+    // The heavy boot/app pair is injected by the native side once xbhook.js
+    // confirms we are on MSP2, so unrelated web views stay untouched.
+    NSArray<NSString *> *scripts = @[@"bridge.js", @"xbhook.js", @"seed.js", @"stub.js"];
+    for (NSString *name in scripts) {
+        NSString *source = XbTweakTextForResource(name);
+        if (source.length == 0) continue;
+        if (![name isEqualToString:@"xbhook.js"]) {
+            // Only touch the page on MSP2; this keeps unrelated web views clean.
+            source = [self hostGatedSource:source];
+        }
+        WKUserScript *script = [[WKUserScript alloc] initWithSource:source
+                                                       injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                    forMainFrameOnly:YES];
+        [ucc addUserScript:script];
+    }
+
+    // If the host app happens to use the same handler name, remove it first so
+    // adding ours cannot throw.
+    [ucc removeScriptMessageHandlerForName:XbTweakBridgeMessageName];
+    [ucc addScriptMessageHandler:self name:XbTweakBridgeMessageName];
+
+    XbTweakLog(@"attached bridge to WKWebViewConfiguration %p", configuration);
+    return YES;
+}
+
+- (BOOL)attachFullToolToConfiguration:(WKWebViewConfiguration *)configuration {
+    [self attachToConfiguration:configuration];
+    WKUserContentController *ucc = configuration.userContentController;
+    NSArray<NSString *> *scripts = @[@"boot.js", @"app.js"];
+    for (NSString *name in scripts) {
+        NSString *source = XbTweakTextForResource(name);
+        if (source.length == 0) continue;
+        source = [self hostGatedSource:source];
+        WKUserScript *script = [[WKUserScript alloc] initWithSource:source
+                                                       injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                    forMainFrameOnly:YES];
+        [ucc addUserScript:script];
+    }
+    return YES;
+}
+
+/// Wraps a script so it only executes on moviestarplanet2.com, even though it
+/// is registered for all documents of the host web view.
+- (NSString *)hostGatedSource:(NSString *)source {
+    static NSString * const prefix =
+        @"(function(){try{"
+         "var h=String(location.hostname||'').toLowerCase();"
+         "if(!(h==='moviestarplanet2.com'||/\\.moviestarplanet2\\.com$/.test(h)))return;"
+         "}catch(e){return;}\n";
+    return [prefix stringByAppendingFormat:@"%@\n})();", source];
+}
+
+- (void)bindWebView:(WKWebView *)webView {
+    if (!webView) return;
+    XbTweakLog(@"WKWebView %p created (bundle: %@)", webView,
+               [NSBundle mainBundle].bundleIdentifier ?: @"?");
+}
+
+- (NSString *)scriptNamed:(NSString *)filename {
+    return XbTweakTextForResource(filename);
+}
+
+#pragma mark - WKScriptMessageHandler
+
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    if (![message.name isEqualToString:XbTweakBridgeMessageName]) return;
+    if (![message.body isKindOfClass:[NSDictionary class]]) return;
+
+    WKWebView *webView = message.webView;
+    if (!webView) {
+        XbTweakLog(@"message without web view: %@", message.body);
+        return;
+    }
+
+    NSDictionary *body = (NSDictionary *)message.body;
+    NSString *kind = [body[@"kind"] isKindOfClass:[NSString class]] ? body[@"kind"] : @"";
+
+    if ([kind isEqualToString:@"inject"]) {
+        NSString *docId = [body[@"docId"] isKindOfClass:[NSString class]] ? body[@"docId"] : nil;
+        [self injectToolIntoWebView:webView docId:docId];
+        return;
+    }
+
+    if ([kind isEqualToString:@"log"]) {
+        id text = body[@"text"];
+        if ([text isKindOfClass:[NSString class]]) XbTweakLog(@"JS: %@", text);
+        return;
+    }
+
+    if (![kind isEqualToString:@"sendMessage"]) return;
+
+    NSString *msgId = [body[@"id"] isKindOfClass:[NSString class]] ? body[@"id"] : nil;
+    NSDictionary *msg = [body[@"msg"] isKindOfClass:[NSDictionary class]] ? body[@"msg"] : @{};
+
+    __weak typeof(self) weakSelf = self;
+    [self handleMessage:msg webView:webView reply:^(NSDictionary *reply) {
+        [weakSelf resolveId:msgId reply:(reply ?: @{ @"ok": @NO }) inWebView:webView];
+    }];
+}
+
+#pragma mark - Message router (mirrors bg.js)
+
+- (void)handleMessage:(NSDictionary *)msg webView:(WKWebView *)webView reply:(XbReplyBlock)reply {
+    NSString *type = [msg[@"type"] isKindOfClass:[NSString class]] ? msg[@"type"] : @"";
+
+    if ([type isEqualToString:@"xb:boot"]) {
+        reply(@{ @"ok": @YES, @"homes": @[], @"questions": @{},
+                 @"emojis": [NSNull null], @"deferred": @YES });
+        return;
+    }
+
+    if ([type isEqualToString:@"xb:pack"]) {
+        id d3 = [self jsonObject:@"d3.json"];
+        if ([d3 isKindOfClass:[NSDictionary class]]) reply(@{ @"ok": @YES, @"emojis": d3 });
+        else reply(@{ @"ok": @NO, @"error": @"emojis-not-found" });
+        return;
+    }
+
+    if ([type isEqualToString:@"xb:catalog"]) {
+        NSArray *homes = [self homesLight];
+        id d2 = [self jsonObject:@"d2.json"];
+        NSDictionary *questions = [d2 isKindOfClass:[NSDictionary class]] ? d2 : @{};
+        reply(@{ @"ok": @YES, @"homes": homes, @"questions": questions });
+        return;
+    }
+
+    if ([type isEqualToString:@"xb:home"]) {
+        NSDictionary *home = [self homeFullByName:msg[@"name"]];
+        if (home && [home[@"bson_data"] isKindOfClass:[NSString class]] &&
+            [home[@"bson_data"] length] > 0) {
+            reply(@{ @"ok": @YES, @"home": home });
+        } else {
+            reply(@{ @"ok": @NO, @"error": @"home-not-found" });
+        }
+        return;
+    }
+
+    if ([type isEqualToString:@"xb:prefetch"]) {
+        NSArray *packs = [msg[@"packs"] isKindOfClass:[NSArray class]] ? msg[@"packs"] : @[@"d1", @"d2"];
+        for (id pack in packs) {
+            if (![pack isKindOfClass:[NSString class]]) continue;
+            NSString *key = [(NSString *)pack lowercaseString];
+            if ([key isEqualToString:@"d1"] || [key isEqualToString:@"homes"]) {
+                [self jsonObject:@"d1.json"];
+            } else if ([key isEqualToString:@"d2"] || [key isEqualToString:@"questions"]) {
+                [self jsonObject:@"d2.json"];
+            } else if ([key isEqualToString:@"d3"] || [key isEqualToString:@"emojis"]) {
+                [self jsonObject:@"d3.json"];
+            }
+        }
+        reply(@{ @"ok": @YES });
+        return;
+    }
+
+    if ([type isEqualToString:@"xb-clipboard-write"]) {
+        NSString *text = [msg[@"text"] isKindOfClass:[NSString class]] ? msg[@"text"] : @"";
+        if (text.length == 0) {
+            reply(@{ @"ok": @NO });
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [UIPasteboard generalPasteboard].string = text;
+            reply(@{ @"ok": @YES });
+        });
+        return;
+    }
+
+    if ([type isEqualToString:@"xbAgSchedule"]) {
+        double when = [msg[@"when"] respondsToSelector:@selector(doubleValue)] ? [msg[@"when"] doubleValue] : 0;
+        double nowMs = [[NSDate date] timeIntervalSince1970] * 1000.0;
+        double seconds = (when > nowMs + 300.0) ? ((when - nowMs) / 1000.0) : 0.8;
+        [self scheduleWakeAfter:seconds webView:webView];
+        reply(@{ @"ok": @YES });
+        return;
+    }
+
+    if ([type isEqualToString:@"xbAgClear"]) {
+        [self cancelWake];
+        reply(@{ @"ok": @YES });
+        return;
+    }
+
+    if ([type isEqualToString:@"xb:injectMain"]) {
+        [self injectToolIntoWebView:webView];
+        reply(@{ @"ok": @YES, @"via": @"tweak" });
+        return;
+    }
+
+    if ([type isEqualToString:@"xb:input"]) {
+        [self handleInput:msg webView:webView reply:reply];
+        return;
+    }
+
+    reply(@{ @"ok": @NO, @"error": @"unsupported" });
+}
+
+#pragma mark - Data packs
+
+- (id)jsonObject:(NSString *)filename {
+    NSString *key = filename.lowercaseString;
+    id cached = self.jsonCache[key];
+    if (cached) return cached;
+
+    NSString *path = XbTweakPathForResource(filename);
+    if (!path) return nil;
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data) return nil;
+
+    NSError *error = nil;
+    id object = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
+    if (!object || error) {
+        XbTweakLog(@"invalid JSON in %@: %@", filename, error.localizedDescription);
+        return nil;
+    }
+    self.jsonCache[key] = object;
+    return object;
+}
+
+- (NSArray *)homesLight {
+    id d1 = [self jsonObject:@"d1.json"];
+    if (![d1 isKindOfClass:[NSArray class]]) return @[];
+
+    NSMutableArray *out = [NSMutableArray array];
+    for (id entry in (NSArray *)d1) {
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *home = (NSDictionary *)entry;
+        NSString *name = [home[@"name"] isKindOfClass:[NSString class]] ? home[@"name"] : @"";
+        NSString *bson = [home[@"bson_data"] isKindOfClass:[NSString class]] ? home[@"bson_data"] : @"";
+        NSString *img = [home[@"img"] isKindOfClass:[NSString class]] ? home[@"img"] : @"";
+        [out addObject:@{
+            @"name": name,
+            @"bundled": @YES,
+            @"hasBson": @(bson.length > 0),
+            @"hasImg": @(img.length > 0),
+            @"img": @""
+        }];
+    }
+    return out;
+}
+
+- (NSDictionary *)homeFullByName:(id)nameObject {
+    if (![nameObject isKindOfClass:[NSString class]]) return nil;
+    NSString *key = [(NSString *)nameObject stringByTrimmingCharactersInSet:
+                     [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (key.length == 0) return nil;
+
+    id d1 = [self jsonObject:@"d1.json"];
+    if (![d1 isKindOfClass:[NSArray class]]) return nil;
+
+    for (id entry in (NSArray *)d1) {
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *home = (NSDictionary *)entry;
+        if ([home[@"name"] isKindOfClass:[NSString class]] && [home[@"name"] isEqualToString:key]) {
+            NSString *img = [home[@"img"] isKindOfClass:[NSString class]] ? home[@"img"] : @"";
+            NSString *bson = [home[@"bson_data"] isKindOfClass:[NSString class]] ? home[@"bson_data"] : @"";
+            return @{ @"name": home[@"name"], @"img": img, @"bson_data": bson, @"bundled": @YES };
+        }
+    }
+    return nil;
+}
+
+#pragma mark - Input (best effort; iOS has no CDP)
+
+- (void)handleInput:(NSDictionary *)msg webView:(WKWebView *)webView reply:(XbReplyBlock)reply {
+    NSString *op = [msg[@"op"] isKindOfClass:[NSString class]] ? msg[@"op"] : @"";
+
+    if ([op isEqualToString:@"click"]) {
+        double x = [msg[@"x"] respondsToSelector:@selector(doubleValue)] ? [msg[@"x"] doubleValue] : 0;
+        double y = [msg[@"y"] respondsToSelector:@selector(doubleValue)] ? [msg[@"y"] doubleValue] : 0;
+        NSString *js = [NSString stringWithFormat:
+            @"(function(){try{"
+             "var el=document.elementFromPoint(%f,%f);if(!el)return false;"
+             "var o={bubbles:true,cancelable:true,clientX:%f,clientY:%f,view:window};"
+             "['mousedown','mouseup','click'].forEach(function(t){"
+             "try{el.dispatchEvent(new MouseEvent(t,o));}catch(e){}"
+             "});"
+             "return true;}catch(e){return false;}})()", x, y, x, y];
+        [self evaluate:js inWebView:webView completion:^(id result, NSError *error) {
+            reply(@{ @"ok": @YES, @"via": @"js" });
+        }];
+        return;
+    }
+
+    if ([op isEqualToString:@"attach"] || [op isEqualToString:@"detach"]) {
+        reply(@{ @"ok": @YES, @"via": @"none" });
+        return;
+    }
+
+    reply(@{ @"ok": @NO, @"error": @"unsupported-op" });
+}
+
+#pragma mark - Injection
+
+- (void)injectToolIntoWebView:(WKWebView *)webView {
+    if (!webView) return;
+    @synchronized (self.injectedDocuments) {
+        // Used by xb:injectMain: only inject when this document has not been
+        // handled yet (xbhook normally did that already).
+        if ([self.injectedDocuments objectForKey:webView]) return;
+    }
+    [self injectToolIntoWebView:webView docId:@"(native)"];
+}
+
+- (void)injectToolIntoWebView:(WKWebView *)webView docId:(NSString * _Nullable)docId {
+    if (!webView) return;
+
+    // xbhook.js sends a fresh document id on every page load. When it differs
+    // from the last one (reload, navigation) the tool is injected again.
+    NSString *documentKey = docId.length > 0 ? docId : @"(native)";
+    @synchronized (self.injectedDocuments) {
+        NSString *known = [self.injectedDocuments objectForKey:webView];
+        if (known && [known isEqualToString:documentKey]) return;
+        [self.injectedDocuments setObject:documentKey forKey:webView];
+    }
+
+    if (!XbTweakTextForResource(@"app.js")) {
+        XbTweakLog(@"app.js missing — cannot inject tool");
+        @synchronized (self.injectedDocuments) {
+            [self.injectedDocuments removeObjectForKey:webView];
+        }
+        return;
+    }
+
+    XbTweakLog(@"injecting tool into %@ (document %@)",
+               webView.URL.host ?: @"(pending)", documentKey);
+    [[XbTweakController sharedController] noteInjectedWebView:webView];
+
+    // Order matters: the auth stub must be in place before boot/app run.
+    NSArray<NSString *> *scripts = @[@"seed.js", @"stub.js", @"boot.js", @"app.js"];
+    [self runScripts:scripts index:0 inWebView:webView];
+}
+
+- (void)runScripts:(NSArray<NSString *> *)scripts
+             index:(NSUInteger)index
+         inWebView:(WKWebView *)webView {
+    if (index >= scripts.count) {
+        XbTweakLog(@"tool injection finished");
+        return;
+    }
+
+    NSString *name = scripts[index];
+    NSString *source = XbTweakTextForResource(name);
+    if (source.length == 0) {
+        [self runScripts:scripts index:index + 1 inWebView:webView];
+        return;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    [self evaluate:source inWebView:webView completion:^(id result, NSError *error) {
+        if (error) {
+            XbTweakLog(@"%@ failed: %@", name, error.localizedDescription);
+        }
+        [weakSelf runScripts:scripts index:index + 1 inWebView:webView];
+    }];
+}
+
+#pragma mark - Alarms (replaces chrome.alarms / xbAgWake)
+
+- (void)scheduleWakeAfter:(NSTimeInterval)seconds webView:(WKWebView *)webView {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.wakeTimer invalidate];
+        self.alarmWebView = webView;
+        __weak typeof(self) weakSelf = self;
+        self.wakeTimer = [NSTimer scheduledTimerWithTimeInterval:MAX(0.05, seconds)
+                                                          repeats:NO
+                                                            block:^(NSTimer *timer) {
+            [weakSelf pushEvent:@{ @"type": @"xbAgWake" } toWebView:webView];
+        }];
+    });
+}
+
+- (void)cancelWake {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.wakeTimer invalidate];
+        self.wakeTimer = nil;
+        self.alarmWebView = nil;
+    });
+}
+
+#pragma mark - JS plumbing
+
+- (void)evaluate:(NSString *)js
+       inWebView:(WKWebView *)webView
+      completion:(void (^ _Nullable)(id _Nullable, NSError * _Nullable))completion {
+    if (js.length == 0 || !webView) {
+        if (completion) completion(nil, nil);
+        return;
+    }
+    void (^run)(void) = ^{
+        [webView evaluateJavaScript:js completionHandler:completion];
+    };
+    if ([NSThread isMainThread]) run();
+    else dispatch_async(dispatch_get_main_queue(), run);
+}
+
+- (NSString *)jsStringLiteral:(NSString *)string {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:(string ?: @"") options:0 error:NULL];
+    if (!data) return @"\"\"";
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+}
+
+- (void)resolveId:(NSString *)msgId reply:(NSDictionary *)reply inWebView:(WKWebView *)webView {
+    if (msgId.length == 0 || !webView) return;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:reply ?: @{} options:0 error:NULL];
+    if (!data) return;
+    NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    NSString *js = [NSString stringWithFormat:@"window.__xbBridgeResolve(%@, JSON.parse(%@));",
+                    [self jsStringLiteral:msgId], [self jsStringLiteral:json]];
+    [self evaluate:js inWebView:webView completion:nil];
+}
+
+- (void)pushEvent:(NSDictionary *)event toWebView:(WKWebView *)webView {
+    if (!webView) return;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:event options:0 error:NULL];
+    if (!data) return;
+    NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    NSString *js = [NSString stringWithFormat:@"window.__xbBridgeDispatch(JSON.parse(%@));",
+                    [self jsStringLiteral:json]];
+    [self evaluate:js inWebView:webView completion:nil];
+}
+
+@end

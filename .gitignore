@@ -1,0 +1,7 @@
+.theos/
+obj/
+packages/
+build-artifacts/
+*.deb
+*.dylib
+*.o

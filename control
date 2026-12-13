@@ -1,0 +1,9 @@
+Package: com.6x0k.xbtweak
+Name: 6x0k Space (Tweak)
+Version: 1.8.88
+Architecture: iphoneos-arm
+Description: Injects the 6x0k Space tool into the official MovieStarPlanet 2 app. Hooks WKWebView, injects the extension scripts and adds a floating fallback web client.
+Maintainer: 6x0k
+Author: 6x0k
+Section: Tweaks
+Depends: firmware (>= 14.0), (mobilesubstrate (>= 0.9.5000) | ellekit)
