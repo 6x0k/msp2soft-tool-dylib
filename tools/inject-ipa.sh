@@ -9,7 +9,8 @@
 # the tweak dylib and its scripts. App Store IPAs are FairPlay-encrypted; they
 # must be decrypted first, otherwise the executable cannot be modified.
 #
-# Requires: unzip, zip, insert_dylib (or optool), ldid (optional but recommended).
+# Requires: unzip, zip, ldid (recommended), and one of:
+#   insert_dylib | optool | python3 + lief (`python3 -m pip install lief`)
 
 set -euo pipefail
 
@@ -33,10 +34,20 @@ RESOURCE_DIR="$SCRIPT_DIR/../layout/Library/Application Support/XbTweak"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
+# Make the output path absolute: the script changes into $WORK_DIR when zipping.
+case "$OUTPUT_IPA" in
+    /*) ;;
+    *) OUTPUT_IPA="$(pwd)/$OUTPUT_IPA" ;;
+esac
+
 echo "==> extracting $INPUT_IPA"
 unzip -q "$INPUT_IPA" -d "$WORK_DIR"
 
-APP_DIR="$(find "$WORK_DIR/Payload" -maxdepth 1 -name '*.app' -type d | head -n 1)"
+# BSD find (macOS) has no -maxdepth, so use a plain glob.
+APP_DIR=""
+for candidate in "$WORK_DIR"/Payload/*.app; do
+    if [ -d "$candidate" ]; then APP_DIR="$candidate"; break; fi
+done
 [ -n "$APP_DIR" ] || { echo "error: Payload/*.app not found" >&2; exit 1; }
 echo "==> app: $APP_DIR"
 
@@ -44,6 +55,19 @@ EXEC_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_DIR/In
 [ -n "$EXEC_NAME" ] || { echo "error: CFBundleExecutable missing" >&2; exit 1; }
 EXEC_PATH="$APP_DIR/$EXEC_NAME"
 [ -f "$EXEC_PATH" ] || { echo "error: $EXEC_PATH not found" >&2; exit 1; }
+
+# Must be read *before* the load command is added: insert_dylib/lief strip or
+# invalidate the signature, and with it the entitlements.
+ORIG_ENTITLEMENTS=""
+if command -v ldid >/dev/null 2>&1; then
+    if ldid -e "$EXEC_PATH" > "$WORK_DIR/entitlements.plist" 2>/dev/null &&
+       [ -s "$WORK_DIR/entitlements.plist" ]; then
+        ORIG_ENTITLEMENTS="$WORK_DIR/entitlements.plist"
+        echo "==> entitlements captured"
+    else
+        rm -f "$WORK_DIR/entitlements.plist"
+    fi
+fi
 
 echo "==> installing dylib"
 mkdir -p "$APP_DIR/Frameworks"
@@ -60,21 +84,31 @@ if command -v insert_dylib >/dev/null 2>&1; then
 elif command -v optool >/dev/null 2>&1; then
     optool install -c load \
         -p "@executable_path/Frameworks/XbTweak.dylib" -t "$EXEC_PATH"
+elif python3 -c 'import lief' >/dev/null 2>&1; then
+    # Portable fallback (works on macOS, Linux, WSL):
+    #   python3 -m pip install lief
+    python3 "$SCRIPT_DIR/add-load-command.py" \
+        "$EXEC_PATH" "@executable_path/Frameworks/XbTweak.dylib"
 else
-    echo "error: insert_dylib or optool is required." >&2
+    echo "error: need insert_dylib, optool or python3 + lief." >&2
     echo "       insert_dylib: https://github.com/Tyilo/insert_dylib/releases" >&2
+    echo "       or:           python3 -m pip install lief" >&2
     exit 1
 fi
 
 if command -v ldid >/dev/null 2>&1; then
     echo "==> ad-hoc signing"
-    SIGN_ARGS=(-S)
+    if [ -z "$ENTITLEMENTS" ] && [ -n "$ORIG_ENTITLEMENTS" ]; then
+        ENTITLEMENTS="$ORIG_ENTITLEMENTS"
+    fi
     if [ -n "$ENTITLEMENTS" ]; then
         [ -f "$ENTITLEMENTS" ] || { echo "error: $ENTITLEMENTS not found" >&2; exit 1; }
-        SIGN_ARGS=(-S"$ENTITLEMENTS")
+        ldid -S"$ENTITLEMENTS" "$EXEC_PATH"
+    else
+        ldid -S "$EXEC_PATH"
     fi
-    ldid "${SIGN_ARGS[@]}" "$APP_DIR/Frameworks/XbTweak.dylib"
-    ldid "${SIGN_ARGS[@]}" "$EXEC_PATH"
+    # The dylib itself needs no entitlements.
+    ldid -S "$APP_DIR/Frameworks/XbTweak.dylib"
 else
     echo "warning: ldid not found — sign the IPA before installing" >&2
 fi
