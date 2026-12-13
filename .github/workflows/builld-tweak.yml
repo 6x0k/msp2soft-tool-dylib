@@ -1,5 +1,11 @@
 name: Build Tweak
 
+# Builds ios-tweak/ (a plain iOS arm64 dylib + .deb) for iPhone/iPadOS.
+# The macOS runner is only the build host — it cross-compiles for iOS.
+#
+# NOTE: macos-14 was retired by GitHub on 2026-11-02. The label is therefore
+# macos-15 (arm64). Do not switch back to macos-14.
+
 on:
   push:
     branches: [ main, master ]
@@ -7,6 +13,17 @@ on:
       - 'ios-tweak/**'
       - '.github/workflows/build-tweak.yml'
   workflow_dispatch:
+    inputs:
+      runner:
+        description: 'macOS runner label'
+        required: false
+        default: 'macos-15'
+        type: string
+      ipa_url:
+        description: 'Optional: direct URL to a DECRYPTED MSP2 .ipa (injects the dylib and uploads a sideloadable IPA)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -14,7 +31,7 @@ permissions:
 jobs:
   tweak:
     name: tweak (${{ matrix.scheme }})
-    runs-on: macos-14
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     strategy:
       fail-fast: false
       matrix:
@@ -28,11 +45,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install dependencies
+      - name: Show toolchain
         run: |
-          brew install ldid dpkg xz
-          echo "Xcode: $(xcode-select -p)"
-          echo "SDK: $(xcrun --sdk iphoneos --show-sdk-path)"
+          xcodebuild -version
+          echo "Xcode path: $(xcode-select -p)"
+          echo "iOS SDK:    $(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "iOS SDK ver: $(xcrun --sdk iphoneos --show-sdk-version)"
+          uname -m
+
+      - name: Install dependencies
+        run: brew install ldid dpkg xz
 
       - name: Setup Theos
         run: |
@@ -45,20 +67,39 @@ jobs:
       - name: Build package
         run: |
           cd ios-tweak
+          # Theos requires a clean tree when switching between schemes.
           make clean ${{ matrix.makeflags }}
           make package FINALPACKAGE=1 ${{ matrix.makeflags }}
 
-      - name: Collect artifacts
+      - name: Collect and verify artifacts
         run: |
           cd ios-tweak
           mkdir -p build-artifacts
           cp packages/*.deb build-artifacts/
+
           DYLIB="$(find .theos -name 'XbTweak.dylib' -type f | head -n 1)"
-          if [ -n "$DYLIB" ]; then
-            cp "$DYLIB" build-artifacts/XbTweak.dylib
-          else
-            echo "warning: XbTweak.dylib not found" >&2
+          if [ -z "$DYLIB" ]; then
+            echo "::error::XbTweak.dylib was not built"
+            exit 1
           fi
+          cp "$DYLIB" build-artifacts/XbTweak.dylib
+
+          echo "== dylib =="
+          file build-artifacts/XbTweak.dylib
+          lipo -info build-artifacts/XbTweak.dylib
+
+          # Sanity check: it must be an iOS arm64 binary, not a macOS one.
+          if ! lipo -info build-artifacts/XbTweak.dylib | grep -q 'arm64'; then
+            echo "::error::XbTweak.dylib is not arm64"
+            exit 1
+          fi
+          if vtool -show-build build-artifacts/XbTweak.dylib 2>/dev/null | grep -q 'platform IOS'; then
+            echo "platform: iOS OK"
+          else
+            echo "::warning::could not confirm iOS platform (vtool)"
+          fi
+
+          echo "== packages =="
           ls -la build-artifacts/
 
       - name: Upload artifacts
@@ -66,4 +107,72 @@ jobs:
         with:
           name: 6x0k-space-tweak-${{ matrix.scheme }}
           path: ios-tweak/build-artifacts/
+          if-no-files-found: error
+
+  # Optional: turn a decrypted MSP2 .ipa into a sideloadable IPA with the tweak
+  # already injected. Only runs on workflow_dispatch with `ipa_url` set.
+  inject-ipa:
+    name: inject ipa
+    if: github.event_name == 'workflow_dispatch' && inputs.ipa_url != ''
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          brew install ldid dpkg xz
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q --upgrade pip
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q lief
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Setup Theos
+        run: |
+          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          mkdir -p "$HOME/theos/sdks"
+          ln -sfn "$SDK" "$HOME/theos/sdks/iPhoneOS.sdk"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Build dylib
+        run: |
+          cd ios-tweak
+          make clean
+          make package FINALPACKAGE=1
+
+      - name: Download decrypted IPA
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
+        run: |
+          curl -L --fail --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/input.ipa" "$IPA_URL"
+          ls -la "$RUNNER_TEMP/input.ipa"
+
+      - name: Inject dylib
+        run: |
+          DYLIB="$(find ios-tweak/.theos -name 'XbTweak.dylib' -type f | head -n 1)"
+          [ -n "$DYLIB" ] || { echo "::error::XbTweak.dylib missing"; exit 1; }
+          chmod +x ios-tweak/tools/inject-ipa.sh
+          bash ios-tweak/tools/inject-ipa.sh \
+            "$RUNNER_TEMP/input.ipa" "$DYLIB" "$RUNNER_TEMP/MSP2-XbTweak.ipa"
+
+      - name: Verify injected IPA
+        run: |
+          IPA="$RUNNER_TEMP/MSP2-XbTweak.ipa"
+          unzip -l "$IPA" | grep -E 'Frameworks/XbTweak\.dylib|XbTweak/(app|boot|stub|seed|bridge|xbhook)\.js|XbTweak/d[123]\.json'
+          EXEC_NAME="$(unzip -p "$IPA" 'Payload/*.app/Info.plist' | plutil -extract CFBundleExecutable raw -o - - 2>/dev/null || true)"
+          echo "executable: ${EXEC_NAME:-unknown}"
+          if [ -n "$EXEC_NAME" ]; then
+            unzip -p "$IPA" "Payload/*.app/$EXEC_NAME" > "$RUNNER_TEMP/app-exe"
+            otool -L "$RUNNER_TEMP/app-exe" | grep -q 'XbTweak.dylib' \
+              && echo "load command: OK" \
+              || { echo "::error::XbTweak.dylib load command missing"; exit 1; }
+          fi
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: MSP2-XbTweak-ipa
+          path: ${{ runner.temp }}/MSP2-XbTweak.ipa
           if-no-files-found: error
