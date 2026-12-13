@@ -133,7 +133,15 @@ NSData *XbTweakDataForResource(NSString *filename) {
     NSString *path = XbTweakPathForResource(filename);
     if (path) {
         data = [NSData dataWithContentsOfFile:path];
-        if (data.length == 0) XbTweakLog(@"cannot read %@", path);
+        if (data.length == 0) {
+            XbTweakLog(@"cannot read %@", path);
+        } else {
+            // Loud on purpose: a stale file on disk (old .deb layout, or an
+            // IPA built earlier with scripts inside the bundle) silently wins
+            // over the embedded copy — this line is how you spot that case.
+            XbTweakLog(@"%@ from disk %@ (%lu bytes) — disk copy takes precedence over embedded",
+                       filename, path, (unsigned long)data.length);
+        }
     }
 
     // 2) copy embedded into the dylib by tools/gen-embedded.py

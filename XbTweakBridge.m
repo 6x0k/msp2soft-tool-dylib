@@ -462,13 +462,24 @@ typedef void (^XbReplyBlock)(NSDictionary *reply);
         [self.injectedDocuments setObject:documentKey forKey:webView];
     }
 
-    if (!XbTweakTextForResource(@"app.js")) {
+    NSString *appSource = XbTweakTextForResource(@"app.js");
+    if (!appSource) {
         XbTweakLog(@"app.js missing — cannot inject tool");
         @synchronized (self.injectedDocuments) {
             [self.injectedDocuments removeObjectForKey:webView];
         }
         return;
     }
+
+    // Which app.js is this? New design carries the .xb-fab-ring CSS (and our
+    // xb-ios-transparent-head patch). If this ever logs design=OLD while the
+    // layout file in the repo is new, the embed (or a disk copy) is stale —
+    // the byte size + the "from disk" lines above pin down which one.
+    BOOL newDesign = [appSource containsString:@"xb-ios-transparent-head"] ||
+                     [appSource containsString:@".xb-fab-ring"];
+    NSUInteger appBytes = [XbTweakDataForResource(@"app.js") length];
+    XbTweakStage(@"js:app", @"%lu bytes, design=%@", (unsigned long)appBytes,
+                 newDesign ? @"NEW" : @"OLD");
 
     XbTweakLog(@"injecting tool into %@ (document %@)",
                webView.URL.host ?: @"(pending)", documentKey);

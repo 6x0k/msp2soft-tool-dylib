@@ -30,8 +30,15 @@ XbTweak_LIBRARIES = z
 XbTweak_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-function -Wno-nullability-completeness
 XbTweak_INSTALL_PATH = /Library/MobileSubstrate/DynamicLibraries
 
-XbTweakResources.m:
+# FORCE: always regenerate. Without prerequisites make would consider a
+# leftover XbTweakResources.m "up to date" forever and silently keep embedding
+# an old app.js (exactly the "new build shows the old UI" trap). Regenerating
+# takes seconds; a stale embed costs a debugging round-trip.
+XbTweakResources.m: FORCE
 	@command -v python3 >/dev/null 2>&1 || { echo "error: python3 is required for tools/gen-embedded.py" >&2; exit 1; }
 	@python3 tools/gen-embedded.py
+
+FORCE:
+.PHONY: FORCE
 
 include $(THEOS_MAKE_PATH)/library.mk
