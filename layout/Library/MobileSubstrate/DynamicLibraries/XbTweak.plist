@@ -1,7 +1,8 @@
 {
     Filter = {
         Bundles = (
-            "com.moviestarplanet.msp2"
+            "com.moviestarplanet.msp2",
+            "com.moviestarplanet22.msp2"
         );
     };
 }

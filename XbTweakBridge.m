@@ -225,7 +225,11 @@ typedef void (^XbReplyBlock)(NSDictionary *reply);
         // A bridge handler must never take the app down.
         XbTweakLog(@"bridge handler %@ threw %@: %@", msg[@"type"],
                    exception.name, exception.reason);
-        reply(@{ @"ok": @NO, @"error": @"exception" });
+        @try {
+            reply(@{ @"ok": @NO, @"error": @"exception" });
+        } @catch (NSException *nested) {
+            XbTweakLog(@"error reply threw %@: %@", nested.name, nested.reason);
+        }
     }
 }
 
@@ -534,24 +538,45 @@ typedef void (^XbReplyBlock)(NSDictionary *reply);
     else dispatch_async(dispatch_get_main_queue(), run);
 }
 
+/// JSON-escapes a string so it can be embedded as a JS string literal.
+/// NSJSONSerialization only accepts arrays/dictionaries at the top level, so the
+/// string is wrapped in an array and the brackets are stripped again. (The
+/// previous version passed the string directly, which raised
+/// `NSInvalidArgumentException: Invalid top-level type in JSON write` for every
+/// bridge reply — i.e. as soon as the tool said hello.)
 - (NSString *)jsStringLiteral:(NSString *)string {
-    NSData *data = [NSJSONSerialization dataWithJSONObject:(string ?: @"") options:0 error:NULL];
+    NSString *value = string ?: @"";
+    NSData *data = [NSJSONSerialization dataWithJSONObject:@[value] options:0 error:NULL];
     if (!data) return @"\"\"";
-    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (json.length >= 2) {
+        return [json substringWithRange:NSMakeRange(1, json.length - 2)];
+    }
+    return @"\"\"";
 }
 
 - (void)resolveId:(NSString *)msgId reply:(NSDictionary *)reply inWebView:(WKWebView *)webView {
     if (msgId.length == 0 || !webView) return;
-    NSData *data = [NSJSONSerialization dataWithJSONObject:reply ?: @{} options:0 error:NULL];
-    if (!data) return;
-    NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    NSString *js = [NSString stringWithFormat:@"window.__xbBridgeResolve(%@, JSON.parse(%@));",
-                    [self jsStringLiteral:msgId], [self jsStringLiteral:json]];
-    [self evaluate:js inWebView:webView completion:nil];
+    @try {
+        NSDictionary *payload = reply ?: @{ @"ok": @NO };
+        if (![NSJSONSerialization isValidJSONObject:payload]) {
+            payload = @{ @"ok": @NO, @"error": @"unserializable-reply" };
+        }
+        NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:NULL];
+        if (!data) return;
+        NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        NSString *js = [NSString stringWithFormat:@"window.__xbBridgeResolve(%@, JSON.parse(%@));",
+                        [self jsStringLiteral:msgId], [self jsStringLiteral:json]];
+        [self evaluate:js inWebView:webView completion:nil];
+    } @catch (NSException *exception) {
+        // Never let a reply take the host app down; JS just times out instead.
+        XbTweakLog(@"resolveId(%@) threw %@: %@", msgId, exception.name, exception.reason);
+    }
 }
 
 - (void)pushEvent:(NSDictionary *)event toWebView:(WKWebView *)webView {
     if (!webView) return;
+    if (![NSJSONSerialization isValidJSONObject:event]) return;
     NSData *data = [NSJSONSerialization dataWithJSONObject:event options:0 error:NULL];
     if (!data) return;
     NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
