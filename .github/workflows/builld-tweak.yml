@@ -1,0 +1,69 @@
+name: Build Tweak
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'ios-tweak/**'
+      - '.github/workflows/build-tweak.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tweak:
+    name: tweak (${{ matrix.scheme }})
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scheme: rootful
+            makeflags: ''
+          - scheme: rootless
+            makeflags: 'THEOS_PACKAGE_SCHEME=rootless'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          brew install ldid dpkg xz
+          echo "Xcode: $(xcode-select -p)"
+          echo "SDK: $(xcrun --sdk iphoneos --show-sdk-path)"
+
+      - name: Setup Theos
+        run: |
+          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          mkdir -p "$HOME/theos/sdks"
+          ln -sfn "$SDK" "$HOME/theos/sdks/iPhoneOS.sdk"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Build package
+        run: |
+          cd ios-tweak
+          make clean ${{ matrix.makeflags }}
+          make package FINALPACKAGE=1 ${{ matrix.makeflags }}
+
+      - name: Collect artifacts
+        run: |
+          cd ios-tweak
+          mkdir -p build-artifacts
+          cp packages/*.deb build-artifacts/
+          DYLIB="$(find .theos -name 'XbTweak.dylib' -type f | head -n 1)"
+          if [ -n "$DYLIB" ]; then
+            cp "$DYLIB" build-artifacts/XbTweak.dylib
+          else
+            echo "warning: XbTweak.dylib not found" >&2
+          fi
+          ls -la build-artifacts/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: 6x0k-space-tweak-${{ matrix.scheme }}
+          path: ios-tweak/build-artifacts/
+          if-no-files-found: error
